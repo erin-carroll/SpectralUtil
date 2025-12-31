@@ -4,6 +4,7 @@ import netCDF4 as nc
 import os
 import numpy as np
 import logging
+import pyproj
 
 numpy_to_gdal = {
     np.dtype(np.float64): 7,
@@ -652,15 +653,30 @@ def get_extent_from_obs(input_file, get_resolution=False):
             - float: Lower right y-coordinate.
     """
     # replace with open_airborne_obs once the lazy loading works
-    ds = nc.Dataset(input_file)
-    lat = ds['lat'][:]
-    lon = ds['lon'][:]
-    if get_resolution:
-        # Not quite right
-        res = np.abs(np.mean(np.diff(lat))), np.abs(np.mean(np.diff(lon)))
-        return np.min(lon), np.max(lat), np.max(lon), np.min(lat), None, None
-    else:
-        return np.min(lon), np.max(lat), np.max(lon), np.min(lat)
+    if input_file.endswith('.nc'):
+        ds = nc.Dataset(input_file)
+        lat = ds['lat'][:]
+        lon = ds['lon'][:]
+        if get_resolution:
+            # Not quite right
+            res = np.abs(np.mean(np.diff(lat))), np.abs(np.mean(np.diff(lon)))
+            return np.min(lon), np.max(lat), np.max(lon), np.min(lat), None, None
+        else:
+            return np.min(lon), np.max(lat), np.max(lon), np.min(lat)
+    elif input_file.endswith(('.hdr', '.dat', '.img')) or '.' not in input_file:
+        meta, ds = open_envi(input_file)
+        ul = meta.geotransform[0], meta.geotransform[3]
+        lr = (ul[0] + meta.geotransform[1] * ds.shape[1], ul[1] + meta.geotransform[5] * ds.shape[0])
+        epsg_in = pyproj.CRS.from_wkt(meta.projection).to_epsg()
+        if epsg_in!=4326:
+            transformer = pyproj.Transformer.from_crs(f"EPSG:{epsg_in}", "EPSG:4326", always_xy=True)
+            ul = transformer.transform(ul[0], ul[1])
+            lr = transformer.transform(lr[0], lr[1])
+        if get_resolution:
+            res = meta.geotransform[1], -meta.geotransform[5]
+            return ul[0], ul[1], lr[0], lr[1], res[0], res[1]
+        else:
+            return ul[0], ul[1], lr[0], lr[1]
 
 def write_envi_file(dat, meta, output_filename, interleave = 'BIL'):
     """

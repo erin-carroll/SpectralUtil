@@ -4,6 +4,7 @@ import numpy as np
 from scipy.spatial import KDTree
 from scipy.signal import convolve2d
 
+import rasterio
 import time
 import spec_io
 from osgeo import osr
@@ -225,6 +226,7 @@ def stack_glts(glt_files, obs_file_lists, output_glt_file, output_file_list):
 @click.argument('output_file', type=click.Path())
 @click.argument('input_file_list', type=click.Path(exists=True))
 @click.option('--ignore_file_list', type=click.Path(exists=True), default=None)
+@click.option('--deprioritize_file_list', type=click.Path(exists=True), default=None)
 @click.option('--x_resolution', type=float, default=None)
 @click.option('--y_resolution', type=float, default=None)
 @click.option('--target_extent_ul_lr', type=float, nargs=4, default=None)
@@ -235,7 +237,7 @@ def stack_glts(glt_files, obs_file_lists, output_glt_file, output_file_list):
 @click.option('--max_distance', type=float, default=None)
 @click.option('--log_file', type=str, default=None)
 @click.option('--log_level', type=click.Choice(["DEBUG","INFO","WARN","ERROR"]), default="INFO")
-def build_obs_nc(output_file, input_file_list, ignore_file_list, x_resolution, y_resolution, target_extent_ul_lr, output_epsg, criteria_band, criteria_mode, n_cores, max_distance, log_file, log_level):
+def build_obs_nc(output_file, input_file_list, ignore_file_list, deprioritize_file_list, x_resolution, y_resolution, target_extent_ul_lr, output_epsg, criteria_band, criteria_mode, n_cores, max_distance, log_file, log_level):
     """
     Build a mosaic from the input file.
 
@@ -243,6 +245,7 @@ def build_obs_nc(output_file, input_file_list, ignore_file_list, x_resolution, y
         output_file (str): Path to the output file.
         input_file_list (str): Path to the input file.
         ignore_file_list (str): Path to a list of files (subset of input_file_list) to be ignored during the mosaic.
+        deprioritize_file_list (str): Path to a list of files (subset of input_file_list) to be deprioritized during the mosaic (i.e., used only when no other data is available for a given pixel).
         x_resolution (float): X resolution of the output mosaic.
         y_resolution (float): Y resolution of the output mosaic.
         target_extent_ul_lr ((float, float, float, float)): Target extent for the mosaic in the format (ul_x, ul_y, lr_x, lr_y).
@@ -265,6 +268,8 @@ def build_obs_nc(output_file, input_file_list, ignore_file_list, x_resolution, y
     logging.debug(f"Building Mosaic from {input_file_list}")
     if ignore_file_list is not None:
         logging.debug(f"Excluding files from {ignore_file_list}")
+    if deprioritize_file_list is not None:
+        logging.debug(f"Deprioritizing files from {deprioritize_file_list}")
     logging.debug(f"Output file: {output_file}")
     logging.debug(f"x_resolution: {x_resolution}")
     logging.debug(f"y_resolution: {y_resolution}")
@@ -285,6 +290,10 @@ def build_obs_nc(output_file, input_file_list, ignore_file_list, x_resolution, y
     ignore_files = []
     if ignore_file_list is not None:
         ignore_files = [x.strip() for x in open(ignore_file_list, 'r').readlines()]
+
+    deprioritize_files = []
+    if deprioritize_file_list is not None:
+        deprioritize_files = [x.strip() for x in open(deprioritize_file_list, 'r').readlines()]
 
     gproj = osr.SpatialReference()
     gproj.ImportFromEPSG(int(output_epsg))
@@ -332,8 +341,19 @@ def build_obs_nc(output_file, input_file_list, ignore_file_list, x_resolution, y
             continue
 
         local_meta, obs = spec_io.load_data(file.strip(), lazy=True, load_glt=False, load_loc=True)
-        loc = np.stack(proj(local_meta.loc[...,0],local_meta.loc[...,1]),axis=-1)
-
+        if file in deprioritize_files:
+            if criteria_mode == "min":
+                obs[...,criteria_band] = obs[...,criteria_band] + 100
+            elif criteria_mode == "max":
+                obs[...,criteria_band] = obs[...,criteria_band] - 100        
+        
+        # loc = np.stack(proj(local_meta.loc[...,0],local_meta.loc[...,1]),axis=-1)
+        if '2018' in file:
+            loc_file = file.replace('obs_ort','ort_igm_ort')+'.hdr' # for NEON-formatted envi files
+        elif '2025' in file:
+            loc_file = file.replace('OBS_Data','IGM_Data')+'.hdr'
+        loc = envi.open(loc_file).open_memmap()[...,0:2]
+        
         sub_glt, sub_glt_insert_idx = find_subgrid_locations(y_grid, x_grid, loc[...,1], loc[...,0], n_workers=n_cores, max_distance=max_distance)  
 
         if sub_glt is None:
