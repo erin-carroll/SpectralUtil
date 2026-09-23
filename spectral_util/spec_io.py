@@ -1,10 +1,12 @@
 from spectral.io import envi
 from osgeo import gdal
 import netCDF4 as nc
+import xarray as xr
 import os
 import numpy as np
 import logging
 import pyproj
+from datetime import datetime, timezone
 
 numpy_to_gdal = {
     np.dtype(np.float64): 7,
@@ -199,6 +201,123 @@ def write_cog(output_file, data, meta, ortho=True, nodata_value=-9999):
     ds = None
     output_dataset = None
 
+def write_nc(output_file, data, meta, variable_name, citation_str=None, nodata_value=-9999):
+    """
+    Writes a NetCDF file.
+
+    Args:
+        output_file (str): Path to the output NetCDF file.
+        data (numpy.ndarray): The spectral data to be written, with shape (bands, rows, cols).
+        meta (SpectralMetadata): The spectral metadata containing geotransform and projection information.
+        variable_name (str): Variable name to use in netcdf output. Either 'reflectance' or 'uncertainty.'
+        nodata_value (int, optional): The nodata value to use. Defaults to -9999.
+        citation_str (str, optional): Citation string to include in netcdf metadata. Defaults to None.
+    """
+    x0, dx, rx, y0, ry, dy = meta.geotransform
+    nb, ny, nx = data.shape
+    
+    x = x0 + dx * (np.arange(nx) + 0.5)
+    y = y0 + dy * (np.arange(ny) + 0.5)
+
+    da = xr.DataArray(
+        data,
+        dims=("wavelength", "northing", "easting"),
+        coords={
+            "wavelength": ("wavelength", meta.wavelengths),
+            "easting": ("easting", x),
+            "northing": ("northing", y),
+        },
+        name=variable_name,
+    )
+
+    if variable_name.lower() == 'reflectance':
+        da.attrs.update({
+            "standard_name": "surface_bidirectional_reflectance_factor",
+            "long_name": "surface hemispherical directional reflectance factor"
+        })
+    elif variable_name.lower() == 'reflectance_uncertainty':
+        da.attrs.update({
+            "long_name": "surface reflectance uncertainty"
+        })
+
+    da.attrs.update({
+        "units": "1",
+        "grid_mapping": "transverse_mercator",
+        "orthorectified": "True",
+    })
+
+    # compression and chunking
+    encoding = {}
+    encoding[variable_name] = {
+        "zlib": True,
+        "complevel": 4,
+        "shuffle": True,
+        "chunksizes": (min(nb, 25), 500, 500),
+        "_FillValue": nodata_value,
+    }
+
+    if not os.path.exists(output_file):
+        ds = da.to_dataset()
+
+        # global attributes
+        ds.attrs.update({
+            "Conventions": "CF-1.6",
+            "date_created": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+            "summary": "This dataset represents land surface reflectance estimates derived from NEON Imaging Spectrometer (NIS) data, collected in the Upper Gunnison river basin during June and July of 2025. These mosaics were derived from the radiance data collected by the NEON Airborne Observation Platform (AOP) assignable asset campaign funded by the Colorado Headwaters Ecological Spectroscopy Study (CHESS).",
+            "instrument": "NEON Imaging Spectrometer",
+            "platform": "NEON Airborne Observation Platform",
+        })
+        if citation_str is not None:
+            with open(citation_str, 'r') as f:
+                citation_str = f.read()
+            ds.attrs["citation"] = citation_str
+        
+        ds["easting"].attrs.update({
+            "description": "UTM easting coordinate for center of grid cell for orthocorrected pixel location",
+            "standard_name": "projection_x_coordinate",
+            "long_name": "X coordinate of projection",
+            "units": "m",
+            "axis": "X",
+        })
+        ds["northing"].attrs.update({
+            "description": "UTM northing coordinate for center of grid cell for orthocorrected pixel location",
+            "standard_name": "projection_y_coordinate",
+            "long_name": "Y coordinate of projection",
+            "units": "m",
+            "axis": "Y",
+        })
+        ds["wavelength"].attrs.update({
+            "standard_name": "radiation_wavelength",
+            "long_name": "Wavelength centers",
+            "units": "nm",
+        })
+
+        ds["fwhm"] = xr.DataArray(meta.fwhm, dims=("wavelength",), coords={"wavelength": ds["wavelength"]})
+        ds["fwhm"].attrs.update({"long_name": "full width at half maximum", "units": "nm"})
+
+        # crs/grid mapping variable
+        ds["transverse_mercator"] = xr.DataArray(0, attrs={
+            "grid_mapping_name": "transverse_mercator",
+            "long_name": "CRS definition",
+            "epsg_code": "EPSG:32613",
+            "units": "m",
+            "semi_major_axis": 6378137.0,
+            "inverse_flattening": 298.257223563,
+            "latitude_of_projection_origin": 0.0,
+            "longitude_of_central_meridian": -105.0,
+            "scale_factor_at_central_meridian": 0.9996,
+            "false_easting": 500000.0,
+            "false_northing": 0.0,
+            "spatial_ref": meta.projection,
+            "crs_wkt": meta.projection,
+            "GeoTransform": " ".join(map(str, meta.geotransform)),
+        })
+        ds.to_netcdf(output_file, engine="netcdf4", encoding=encoding)
+    else:
+        with xr.open_dataset(output_file, engine="netcdf4") as ds0:
+            ds = ds0.copy(deep=False)
+        ds[variable_name] = da
+        ds.to_netcdf(output_file, mode="a", engine="netcdf4", encoding=encoding)
 
 def envi_header(input_file):
     """

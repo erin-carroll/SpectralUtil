@@ -4,9 +4,13 @@ import numpy as np
 from scipy.spatial import KDTree
 from scipy.signal import convolve2d
 
+from spectral.io import envi
+try:
+    import spec_io
+except:
+    import spectral_util.spec_io as spec_io
 import rasterio
 import time
-import spec_io
 from osgeo import osr
 import pyproj
 import logging
@@ -170,6 +174,46 @@ def find_subgrid_locations(y_grid: np.array, x_grid: np.array, y_subgrid: np.arr
 
     return np.stack((col_indices, row_indices), axis=-1), sub_glt_insert_idx
 
+def find_subgrid_locations_analytical(ul_x, ul_y, x_res, y_res, x_subgrid, y_subgrid, ncols_out, nrows_out):
+    """
+    Analytical appraoch to finding the locations of the subgrid elements within the main grid, given a regular grid, pre-orthorectified tiles, and the same crs / resolution across subgrids and the main grid.
+
+    Args:
+        ul_x (float): The x coordinate of the upper left corner of the main grid.
+        ul_y (float): The y coordinate of the upper left corner of the main grid.
+        x_resolution (float): X resolution of the output mosaic.
+        y_resolution (float): Y resolution of the output mosaic.
+        x_subgrid (np.array): longitude subgrid - loc[...,0]
+        y_subgrid (np.array): latitude subgrid - loc[...,1]
+        ncols_out (float): ncols in the main grid
+        nrows_out (float): nrows in the main grid
+
+    Returns:
+        np.ndarray: The (row, col) indices of the subgrid elements in the main grid.
+    """
+    col0 = np.rint((x_subgrid - ul_x) / x_res)
+    row0 = np.rint((ul_y - y_subgrid) / y_res*-1) # need y-resolution positive here
+
+    valid = (col0 >= 0) & (col0 < ncols_out) & (row0 >= 0) & (row0 < nrows_out)
+
+    sub_glt_insert_idx = np.zeros((*col0.shape, 2))
+    # figure out whether to add 1 or not... ?
+    sub_glt_insert_idx[..., 0][valid] = row0[valid]
+    sub_glt_insert_idx[..., 1][valid] = col0[valid]   
+
+    # Ensure consistent nodata: if either is 0, both are 0
+    bad = (sub_glt_insert_idx[..., 0] == 0) | (sub_glt_insert_idx[..., 1] == 0)
+    sub_glt_insert_idx[bad, :] = 0
+
+    sub_glt_insert_idx = sub_glt_insert_idx.astype(np.int32)
+
+    sub_glt = np.indices((x_subgrid.shape[0], x_subgrid.shape[1]), dtype=np.int32).transpose(1, 2, 0)
+
+    if np.sum(sub_glt_insert_idx) == 0:
+        sub_glt_insert_idx = None
+        sub_glt = None
+
+    return sub_glt_insert_idx, sub_glt, valid
 
 @click.command()
 @click.argument('glt_files', type=click.Path(exists=True))
@@ -340,7 +384,7 @@ def build_obs_nc(output_file, input_file_list, ignore_file_list, deprioritize_fi
             logging.debug(f'{file} Ignored')
             continue
 
-        local_meta, obs = spec_io.load_data(file.strip(), lazy=True, load_glt=False, load_loc=True)
+        local_meta, obs = spec_io.load_data(file.strip(), lazy=False, load_glt=False, load_loc=True)
         if file in deprioritize_files:
             if criteria_mode == "min":
                 obs[...,criteria_band] = obs[...,criteria_band] + 100
@@ -391,7 +435,226 @@ def build_obs_nc(output_file, input_file_list, ignore_file_list, deprioritize_fi
 
     spec_io.write_cog(output_file, glt, meta, nodata_value=0)
 
+@click.command()
+@click.argument('output_file', type=click.Path())
+@click.argument('input_file_list', type=click.Path(exists=True))
+@click.option('--ignore_file_list', type=click.Path(exists=True), default=None)
+@click.option('--deprioritize_file_list', type=click.Path(exists=True), default=None)
+@click.option('--cloud_shadow_mask_list', type=click.Path(exists=True), default=None)
+@click.option('--x_resolution', type=float, default=None)
+@click.option('--y_resolution', type=float, default=None)
+@click.option('--target_extent_ul_lr', type=float, nargs=4, default=None)
+@click.option('--output_epsg', type=str, default=4326)
+@click.option('--criteria_band', type=int, default=None)
+@click.option('--criteria_mode', type=click.Choice(["min","max"]), default="min")
+@click.option('--n_cores', type=int, default=1)
+@click.option('--max_distance', type=float, default=None)
+@click.option('--log_file', type=str, default=None)
+@click.option('--log_level', type=click.Choice(["DEBUG","INFO","WARN","ERROR"]), default="INFO")
+def build_obs_nc_cloudshadow(output_file, input_file_list, ignore_file_list, deprioritize_file_list, cloud_shadow_mask_list, x_resolution, y_resolution, target_extent_ul_lr, output_epsg, criteria_band, criteria_mode, n_cores, max_distance, log_file, log_level):
+    """
+    Build a mosaic from the input file.
 
+    Args:
+        output_file (str): Path to the output file.
+        input_file_list (str): Path to the input file.
+        ignore_file_list (str): Path to a list of files (subset of input_file_list) to be ignored during the mosaic.
+        deprioritize_file_list (str): Path to a list of files (subset of input_file_list) to be deprioritized during the mosaic (i.e., used only when no other data is available for a given pixel).
+        cloud_shadow_mask_list (str): Path to a list of file-specific geojsons to be used as cloud shadow masks.
+        x_resolution (float): X resolution of the output mosaic.
+        y_resolution (float): Y resolution of the output mosaic.
+        target_extent_ul_lr ((float, float, float, float)): Target extent for the mosaic in the format (ul_x, ul_y, lr_x, lr_y).
+        output_epsg (str): EPSG code for the output projection.
+        criteria_band (int): Band to use for the criteria.
+        criteria_mode (str): Mode to use for the criteria.
+        n_cores (int): Number of cores to use for processing.
+        max_distance (float): Maximum distance, in output CRS units, to solve for
+        log_file (str): Path to the log file.
+        log_level (str): Logging verbosity.
+    """
+
+    logging.basicConfig(
+        format="%(levelname)s:%(asctime)s || %(filename)s:%(funcName)s() | %(message)s",
+        level=log_level,
+        filename=log_file,
+        datefmt="%Y-%m-%d,%H:%M:%S",
+    )
+
+    logging.debug(f"Building Mosaic from {input_file_list}")
+    if ignore_file_list is not None:
+        logging.debug(f"Excluding files from {ignore_file_list}")
+    if deprioritize_file_list is not None:
+        logging.debug(f"Deprioritizing files from {deprioritize_file_list}")
+    if cloud_shadow_mask_list is not None:
+        logging.debug(f"Using cloud shadow masks from {cloud_shadow_mask_list}")
+    logging.debug(f"Output file: {output_file}")
+    logging.debug(f"x_resolution: {x_resolution}")
+    logging.debug(f"y_resolution: {y_resolution}")
+    logging.debug(f"target_extent_ul_lr: {target_extent_ul_lr}")
+    logging.debug(f"output_epsg: {output_epsg}")
+
+    if y_resolution is not None and y_resolution > 0:
+        logging.warning("y_resolution is set to a positive value, which is not common.  Unless this is being done very intentionally, stop, and make y negative.")
+    elif y_resolution is None:
+        y_resolution = -1 * x_resolution
+
+    if input_file_list.endswith(".nc"):
+        input_files = [input_file_list]
+    else:
+        input_files = [x.strip() for x in open(input_file_list, 'r').readlines()]
+
+    ignore_files = []
+    if ignore_file_list is not None:
+        ignore_files = [x.strip() for x in open(ignore_file_list, 'r').readlines()]
+
+    deprioritize_files = []
+    if deprioritize_file_list is not None:
+        deprioritize_files = [x.strip() for x in open(deprioritize_file_list, 'r').readlines()]
+
+    cloud_shadow_masks = []
+    if cloud_shadow_mask_list is not None:
+        cloud_shadow_masks = [x.strip() for x in open(cloud_shadow_mask_list, 'r').readlines()]
+
+    gproj = osr.SpatialReference()
+    gproj.ImportFromEPSG(int(output_epsg))
+    wkt = gproj.ExportToWkt()
+    proj = pyproj.Proj(f"epsg:{output_epsg}")
+
+    if target_extent_ul_lr:
+        ul_lr = target_extent_ul_lr # in output epsg projection
+    else:
+        # Always gets this in 4326
+        ul_lr = get_ul_lr_from_files(input_files, get_resolution=False)
+        # convert to output epsg
+        ul = proj(ul_lr[0], ul_lr[1])
+        lr = proj(ul_lr[2], ul_lr[3])
+        ul_lr = [ul[0], ul[1], lr[0], lr[1]]
+    
+    if str(output_epsg)[0] == "4" and x_resolution > 1:
+        raise ValueError(f"x_resolution is {x_resolution} (indicating meters), and EPSG is {output_epsg}.  Smells like lat/lon and UTM mismatch.  Terminating.")
+
+    logging.info("Bounding box (ul_lr): " + str(ul_lr)) 
+
+    trans = [ul_lr[0] - x_resolution/2., x_resolution, 0, 
+             ul_lr[1] - y_resolution/2., 0, y_resolution]
+    meta = spec_io.GenericGeoMetadata(['GLT X', 'GLT Y', 'File Index', 'OBS val'], 
+                                      projection=wkt, 
+                                      geotransform=trans, 
+                                      pre_orthod=True, 
+                                      nodata_value=0)
+
+    glt = np.zeros(( int(np.ceil((ul_lr[3] - ul_lr[1]) / y_resolution)), 
+                     int(np.ceil((ul_lr[2] - ul_lr[0]) / x_resolution)),
+                     3), dtype=np.int32)
+    criteria = np.zeros((glt.shape[0], glt.shape[1]), dtype=np.float32)
+    criteria[...] = np.nan
+
+    y_grid_steps = np.arange(ul_lr[1], ul_lr[3] - trans[5]*0.01,trans[5])
+    x_grid_steps = np.arange(ul_lr[0], ul_lr[2] - trans[1]*0.01,trans[1])
+    y_grid, x_grid = np.meshgrid(y_grid_steps, 
+                                 x_grid_steps,
+                                 indexing='ij')
+    
+    count_OOB = 0
+    for _file, file in enumerate(tqdm(input_files, desc="Calculating GLT, File:", unit="files", ncols=80)):
+        if file in ignore_files:
+            logging.debug(f'{file} Ignored')
+            continue
+
+        # loc = np.stack(proj(local_meta.loc[...,0],local_meta.loc[...,1]),axis=-1)
+        if '2018' in file:
+            loc_file = file.replace('OBS_Data','IGM_Data')+'.hdr' # for NEON-formatted envi files
+            fid = file.split('/')[-1].removesuffix('_OBS_Data')
+            cloud_shadow_mask = [x for x in cloud_shadow_masks if fid in x]
+            deprioritize_file = [x for x in deprioritize_files if fid in x]
+        elif '2025' in file:
+            loc_file = file.replace('OBS_Data','IGM_Data')+'.hdr'
+            # fid = file.split('/')[-1].split('_')
+            # domain = fid[3]
+            # date = fid[1]
+            # line = fid[5].split('-')[0]
+            # cloud_shadow_mask = [x for x in cloud_shadow_masks if domain in x and date in x and line in x]
+            # deprioritize_file = [x for x in deprioritize_files if domain in x and date in x and line in x]
+            cloud_shadow_mask = []
+            deprioritize_file = []
+
+        # check it OOB before find_subgrid_locations
+        loc = envi.open(loc_file)
+        nodatavalue = float(loc.metadata['data ignore value'])
+        loc = loc.open_memmap()[...,0:2]
+        x = loc[..., 0]
+        y = loc[..., 1]
+        valid = ~np.isclose(x, nodatavalue)
+        xmin = x[valid].min()
+        xmax = x[valid].max()
+        ymin = y[valid].min()
+        ymax = y[valid].max()     
+        if not (xmin <= ul_lr[2] and xmax >= ul_lr[0] and ymin <= ul_lr[1] and ymax >= ul_lr[3]):
+            logging.debug(f'{file} OOB early')
+            count_OOB += 1
+            continue
+
+        local_meta, obs = spec_io.load_data(file.strip(), lazy=False, load_glt=False, load_loc=True)
+
+        if len(cloud_shadow_mask) > 0:
+            cloud_shadow_mask = cloud_shadow_mask[0]
+            logging.debug(f'Applying cloud shadow mask from {cloud_shadow_mask} to {file}')
+            cloud_mask = envi.open(cloud_shadow_mask).open_memmap()[...,0]
+            if criteria_mode == "min":
+                obs[...,criteria_band][cloud_mask==1] = obs[...,criteria_band][cloud_mask==1] + 200
+            elif criteria_mode == "max":
+                obs[...,criteria_band][cloud_mask==1] = obs[...,criteria_band][cloud_mask==1] - 200
+        
+        if len(deprioritize_file) > 0:
+            if criteria_mode == "min":
+                obs[...,criteria_band] = obs[...,criteria_band] + 100
+            elif criteria_mode == "max":
+                obs[...,criteria_band] = obs[...,criteria_band] - 100
+        
+        sub_glt, sub_glt_insert_idx = find_subgrid_locations(y_grid, x_grid, loc[...,1], loc[...,0], n_workers=n_cores, max_distance=max_distance)  
+
+        if sub_glt is None:
+            logging.debug(f'{file} OOB')
+            count_OOB += 1
+            continue
+
+        remove_negatives(sub_glt, clean_contiguous=True)
+
+        if criteria_band is not None:
+            raw_ob = obs[:,:,criteria_band]
+            ob = raw_ob[np.abs(sub_glt[...,1])-1, np.abs(sub_glt[...,0])-1]
+            existing_crit = criteria[sub_glt_insert_idx[...,0], sub_glt_insert_idx[...,1]]
+            valid =  np.logical_and(sub_glt[...,0] != meta.nodata_value, ob != local_meta.nodata_value)
+
+            if criteria_mode == "min":
+                crit_mask = np.logical_and(ob < existing_crit, valid)
+            elif criteria_mode == "max":
+                crit_mask = np.logical_and(ob > existing_crit, valid)
+            else:
+                raise ValueError(f"Invalid criteria_mode: {criteria_mode}")
+            
+            # In any mode, if there were no previous data, that counts too
+            crit_mask = np.logical_or(crit_mask, np.logical_and(valid, np.isnan(existing_crit)))
+
+            # only assign criteria band if used
+            criteria[sub_glt_insert_idx[crit_mask,0], sub_glt_insert_idx[crit_mask,1]] = ob[crit_mask]
+        else:
+            crit_mask = sub_glt[...,0] != 0 
+
+        glt[sub_glt_insert_idx[crit_mask,0], sub_glt_insert_idx[crit_mask,1], :2] = sub_glt[crit_mask,:]
+        glt[sub_glt_insert_idx[crit_mask,0], sub_glt_insert_idx[crit_mask,1], 2] = _file + 1
+
+    logging.info("Cleaning GLT")
+    remove_negatives(glt, clean_contiguous=True)
+
+    if count_OOB < len(input_files): # only write if some files had valid data; otherwise the GLT will be empty
+        logging.info("Some files in bounds, export")
+        spec_io.write_cog(output_file, glt, meta, nodata_value=0)
+    else:
+        logging.info("All files OOB, no export")
+    logging.info("done")
+
+    
 @click.command()
 @click.argument('glt_file', type=click.Path(exists=True))
 @click.argument('raw_files', type=click.Path(exists=True))
@@ -400,7 +663,9 @@ def build_obs_nc(output_file, input_file_list, ignore_file_list, deprioritize_fi
 @click.option('--bands', default=None, type=int, multiple=True)
 @click.option('--output_format', default='tif', type=str, help="Output format")
 @click.option('--glt_nodata_value', default=None, type=int, help="GLT Nodata Value")
-def apply_glt(glt_file, raw_files, output_file, nodata_value, bands, output_format, glt_nodata_value):
+@click.option('--variable_name', default=None, type=str, help="Variable name to use in netcdf metadata")
+@click.option('--citation_str', default=None, type=str, help="Citation string to include in netcdf metadata")
+def apply_glt(glt_file, raw_files, output_file, nodata_value, bands, output_format, glt_nodata_value, variable_name, citation_str):
     """
     Apply the GLT to the input files.
 
@@ -410,7 +675,9 @@ def apply_glt(glt_file, raw_files, output_file, nodata_value, bands, output_form
         output_file (str): Path to the output file.
         nodata_value (float): Nodata value for the output.
         bands (int): Bands to use for the output (None = all)
+        output_format (str): Output file format (tif, envi, netcdf). Default is tif.
         glt_nodata_value (int): Override the nodata value in the GLT file; used to support legacy files only, generally should be ignored
+        citation_str (str): Citation string to include in netcdf metadata (ignored for other formats).
     """
     glt_meta, glt = spec_io.load_data(glt_file, lazy=False)
     if glt_nodata_value is not None:
@@ -453,7 +720,83 @@ def apply_glt(glt_file, raw_files, output_file, nodata_value, bands, output_form
             spec_io.write_cog(output_file, outdata, output_meta, nodata_value=nodata_value)
         elif output_format == 'envi':
             spec_io.create_envi_file(output_file, outdata.shape, output_meta, outdata.dtype)
-            spec_io.write_bil_chunk(outdata.transpose((0,2,1)), output_file, 0, (glt.shape[0], outdata.shape[-1], glt.shape[1]) )
+            spec_io.write_bil_chunk(outdata.transpose((0,2,1)), output_file, 0, (glt.shape[0], outdata.shape[-1], glt.shape[1]))
+        elif output_format == 'netcdf':
+            spec_io.write_nc(output_file, outdata.transpose((-1,0,1)), output_meta, variable_name, nodata_value=nodata_value, citation_str=citation_str)
+        else:
+            logging.error('Unsupported output file type')
+    else:
+        logging.info('No data found; skipping output file write')
+
+
+@click.command()
+@click.argument('glt_file', type=click.Path(exists=True))
+@click.argument('raw_files', type=click.Path(exists=True))
+@click.argument('initialized_zarr_file', type=click.Path(exists=True))
+@click.option('--nodata_value', type=float, default=-9999)
+@click.option('--bands', default=None, type=int, multiple=True)
+@click.option('--output_format', default='zarr', type=str, help="Output format")
+@click.option('--glt_nodata_value', default=None, type=int, help="GLT Nodata Value")
+def apply_glt_zarr(glt_file, raw_files, initialized_zarr_file, nodata_value, bands, output_format, glt_nodata_value):
+    """
+    Apply the GLT to the input files.
+
+    Args:
+        glt_file (str): Path to the GLT file.
+        raw_files (str): Path to the raw files.
+        initialized_zarr_file (str): Path to an existing zarr file to write to.
+        nodata_value (float): Nodata value for the output.
+        bands (int): Bands to use for the output (None = all)
+        output_format (str): Output file format (tif, envi, zarr). Default is zarr.
+        glt_nodata_value (int): Override the nodata value in the GLT file; used to support legacy files only, generally should be ignored
+    """
+    glt_meta, glt = spec_io.load_data(glt_file, lazy=False)
+    if glt_nodata_value is not None:
+        glt_meta.nodata_value = glt_nodata_value
+    glt = glt.astype(np.int32) # make sure we're not in legacy uint format
+    mask = glt[...,0] == glt_meta.nodata_value
+    glt[...,:2] = np.abs(glt[...,:2])
+    if glt_meta.nodata_value == 0:
+        glt[...,:3] -= 1
+
+    if raw_files.endswith(".txt"):
+        input_files = open(raw_files, 'r').readlines()
+    else:
+        input_files = [raw_files]
+        if glt.shape[-1] == 2:
+            glt = np.append(glt, np.zeros((glt.shape[0],glt.shape[1],1),dtype=np.int32),axis=2)
+        glt[mask,-1] = -1
+
+    outdata = None
+    for _file, file in enumerate(tqdm(input_files, ncols=80, desc="Apply GLT, File:", unit="files")):
+        if np.any(glt[...,2] == _file):
+            valid_glt = glt[...,2] == _file
+
+            meta, dat = spec_io.load_data(file.strip(), lazy=True, load_glt=False)
+            if bands is None or len(bands) == 0:
+                bands = np.arange(dat.shape[2])
+            dat = dat[...,bands]
+
+            if outdata is None:
+                outdata = np.zeros((glt.shape[0], glt.shape[1], dat.shape[2]), dtype=dat.dtype) + nodata_value
+
+            outdata[valid_glt, :] = dat[glt[valid_glt, 1], glt[valid_glt, 0], :]
+
+    if outdata is not None:
+        logging.info(f'Writing to {initialized_zarr_file}')
+        output_meta = deepcopy(meta)
+        output_meta.projection = glt_meta.projection
+        output_meta.geotransform = glt_meta.geotransform
+        if output_format == 'zarr':
+            root = zarr.open_group(initialized_zarr_file, mode='a')
+            b0 = np.min(bands)
+            b1 = np.max(bands) + 1
+            if 'rfl' in raw_files:
+                rfl = root['reflectance']
+                rfl[..., b0:b1] = outdata.astype(np.float32, copy=False)
+            elif 'uncert' in raw_files:
+                unc = root['uncertainty']
+                unc[..., b0:b1] = outdata.astype(np.float32, copy=False)
         else:
             logging.error('Unsupported output file time')
     else:
@@ -466,7 +809,9 @@ def cli():
 
 
 cli.add_command(build_obs_nc)
+cli.add_command(build_obs_nc_cloudshadow)
 cli.add_command(apply_glt)
+cli.add_command(apply_glt_zarr)
 cli.add_command(stack_glts)
 
 
